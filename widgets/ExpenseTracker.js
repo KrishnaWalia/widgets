@@ -178,11 +178,38 @@ function ensureMonthDirectory(fm, monthKey) {
   return monthDir;
 }
 
+function downloadWithTimeout(fm, filePath, ms) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const timer = Timer.schedule(ms, false, () => {
+      if (!settled) {
+        settled = true;
+        resolve(false);
+      }
+    });
+    Promise.resolve(fm.downloadFileFromiCloud(filePath))
+      .then(() => {
+        if (!settled) {
+          settled = true;
+          timer.invalidate();
+          resolve(true);
+        }
+      })
+      .catch(() => {
+        if (!settled) {
+          settled = true;
+          timer.invalidate();
+          resolve(false);
+        }
+      });
+  });
+}
+
 async function readTextFileSafe(fm, filePath) {
   if (!fm.fileExists(filePath)) return null;
   try {
     if (!fm.isFileDownloaded(filePath)) {
-      await fm.downloadFileFromiCloud(filePath);
+      await downloadWithTimeout(fm, filePath, 2000);
     }
     return fm.readString(filePath);
   } catch (_) {
@@ -414,7 +441,7 @@ function writeMonthlyReports(fm, monthDir, monthKey, entries, stats) {
   );
 }
 
-async function writeYearlyReport(fm, yearKey) {
+async function writeYearlyReport(fm, yearKey, currentMonthCache) {
   const baseDir = fm.joinPath(fm.documentsDirectory(), ROOT_FOLDER);
   if (!fm.fileExists(baseDir)) {
     fm.createDirectory(baseDir);
@@ -444,8 +471,14 @@ async function writeYearlyReport(fm, yearKey) {
 
   for (const monthKey of monthFolders) {
     const mDir = fm.joinPath(baseDir, monthKey);
-    const budget = await loadBudget(fm, mDir);
-    const entries = await loadMonthEntries(fm, mDir);
+    const useCache =
+      currentMonthCache && currentMonthCache.monthKey === monthKey;
+    const budget = useCache
+      ? currentMonthCache.budget
+      : await loadBudget(fm, mDir);
+    const entries = useCache
+      ? currentMonthCache.entries
+      : await loadMonthEntries(fm, mDir);
 
     let monthSpent = 0;
     for (const e of entries) {
@@ -566,7 +599,11 @@ async function addExpense(amountInput, categoryInput, subcategoryInput) {
   const allEntries = await loadMonthEntries(fm, monthDir);
   const stats = computeStats(allEntries, budget, now.dateKey);
   writeMonthlyReports(fm, monthDir, now.monthKey, allEntries, stats);
-  await writeYearlyReport(fm, now.yearKey);
+  await writeYearlyReport(fm, now.yearKey, {
+    monthKey: now.monthKey,
+    budget,
+    entries: allEntries,
+  });
 
   return { entry: dayEntries[dayEntries.length - 1], stats, now };
 }
@@ -586,7 +623,11 @@ async function updateMonthlyBudget(budgetInput) {
   const allEntries = await loadMonthEntries(fm, monthDir);
   const stats = computeStats(allEntries, budget, now.dateKey);
   writeMonthlyReports(fm, monthDir, now.monthKey, allEntries, stats);
-  await writeYearlyReport(fm, now.yearKey);
+  await writeYearlyReport(fm, now.yearKey, {
+    monthKey: now.monthKey,
+    budget,
+    entries: allEntries,
+  });
 
   return { stats, now };
 }
@@ -677,7 +718,25 @@ async function buildWidget(familyOverride) {
 }
 
 // ===== Shortcut Input Handler =====
+function getFieldCaseInsensitive(obj, keyName) {
+  if (!obj || typeof obj !== "object") return undefined;
+  if (Object.prototype.hasOwnProperty.call(obj, keyName)) {
+    return obj[keyName];
+  }
+  const target = keyName.toLowerCase();
+  const keys = Object.keys(obj);
+  for (let i = 0; i < keys.length; i++) {
+    if (keys[i].toLowerCase() === target) {
+      return obj[keys[i]];
+    }
+  }
+  return undefined;
+}
+
 function parseShortcutPayload(rawInput) {
+  if (Array.isArray(rawInput)) {
+    return rawInput.length > 0 ? parseShortcutPayload(rawInput[0]) : null;
+  }
   if (rawInput && typeof rawInput === "object") {
     return rawInput;
   }
@@ -707,12 +766,16 @@ async function handleShortcut(rawInput) {
     const payload = parseShortcutPayload(rawInput);
     if (!payload) {
       throw new Error(
-        "Invalid shortcut input. Expected JSON { amount, category, subcategory }."
+        "Invalid shortcut input (" +
+          typeof rawInput +
+          "). Expected Dictionary { amount, category, subcategory }."
       );
     }
 
-    if (payload.action === "setBudget") {
-      const res = await updateMonthlyBudget(payload.budget);
+    if (getFieldCaseInsensitive(payload, "action") === "setBudget") {
+      const res = await updateMonthlyBudget(
+        getFieldCaseInsensitive(payload, "budget")
+      );
       Script.setShortcutOutput(
         "Budget set to " + formatINR(res.stats.budget) + " for " + res.now.monthKey
       );
@@ -720,9 +783,9 @@ async function handleShortcut(rawInput) {
     }
 
     const res = await addExpense(
-      payload.amount,
-      payload.category,
-      payload.subcategory
+      getFieldCaseInsensitive(payload, "amount"),
+      getFieldCaseInsensitive(payload, "category"),
+      getFieldCaseInsensitive(payload, "subcategory")
     );
     const tail =
       res.stats.budget > 0
@@ -879,9 +942,28 @@ async function runInAppMenu() {
 }
 
 // ===== Entry Point =====
-async function main() {
+function getShortcutInput() {
   if (args.shortcutParameter !== null && args.shortcutParameter !== undefined) {
-    await handleShortcut(args.shortcutParameter);
+    return args.shortcutParameter;
+  }
+  if (Array.isArray(args.plainTexts) && args.plainTexts.length > 0) {
+    return args.plainTexts[0];
+  }
+  return null;
+}
+
+async function main() {
+  const shortcutInput = getShortcutInput();
+  if (shortcutInput !== null) {
+    await handleShortcut(shortcutInput);
+    Script.complete();
+    return;
+  }
+
+  if (config.runsWithSiri) {
+    Script.setShortcutOutput(
+      "Error: No input received. In Run Script, set Parameter to Dictionary."
+    );
     Script.complete();
     return;
   }
