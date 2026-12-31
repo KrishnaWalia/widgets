@@ -1,14 +1,13 @@
 // SyncWidgets.js
 // Upload this file ONCE to iCloud Drive/Scriptable/ (via icloud.com/iclouddrive).
 // Run it inside the Scriptable app on iPhone to pull all /widgets/*.js files
-// from your private GitHub repository into iCloud Drive/Scriptable/.
+// from your public GitHub repository into iCloud Drive/Scriptable/.
 
 // ===== Settings =====
 const GITHUB_OWNER = "KrishnaWalia";
 const GITHUB_REPO = "Iphone-widgets";
 const GITHUB_BRANCH = "main";
 const WIDGETS_PATH = "widgets";
-const KEYCHAIN_TOKEN_KEY = "iphone_widgets_github_pat";
 
 const COLORS = {
   bg: "#0f1115",
@@ -26,41 +25,7 @@ async function showMessage(title, message) {
   await alert.present();
 }
 
-async function promptForToken(existingMessage) {
-  const alert = new Alert();
-  alert.title = "GitHub Token";
-  alert.message =
-    existingMessage ||
-    "Paste a Fine-Grained PAT with Contents: Read-only access to " +
-      GITHUB_REPO +
-      ". Stored in iOS Keychain.";
-  alert.addSecureTextField("github_pat_...");
-  alert.addAction("Save");
-  alert.addCancelAction("Cancel");
-
-  const idx = await alert.present();
-  if (idx === -1) return null;
-
-  const token = (alert.textFieldValue(0) || "").trim();
-  if (!token) {
-    await showMessage("Invalid Token", "Token cannot be empty.");
-    return null;
-  }
-
-  Keychain.set(KEYCHAIN_TOKEN_KEY, token);
-  return token;
-}
-
-function buildHeaders(token, accept) {
-  return {
-    Authorization: "Bearer " + token,
-    Accept: accept,
-    "X-GitHub-Api-Version": "2022-11-28",
-    "User-Agent": "Scriptable-SyncWidgets",
-  };
-}
-
-async function fetchWidgetsList(token) {
+async function fetchWidgetsList() {
   const url =
     "https://api.github.com/repos/" +
     encodeURIComponent(GITHUB_OWNER) +
@@ -72,7 +37,11 @@ async function fetchWidgetsList(token) {
     encodeURIComponent(GITHUB_BRANCH);
 
   const req = new Request(url);
-  req.headers = buildHeaders(token, "application/vnd.github+json");
+  req.headers = {
+    Accept: "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28",
+    "User-Agent": "Scriptable-SyncWidgets",
+  };
 
   let raw;
   try {
@@ -82,18 +51,16 @@ async function fetchWidgetsList(token) {
   }
 
   const status = req.response ? req.response.statusCode : 0;
-  if (status === 401 || status === 403) {
-    throw new Error(
-      "GitHub auth failed (HTTP " +
-        status +
-        "). Check or update your PAT in SyncWidgets."
-    );
+  if (status === 403) {
+    throw new Error("GitHub API rate limit hit (HTTP 403). Try again later.");
   }
   if (status === 404) {
     throw new Error(
-      "Not found (HTTP 404). Check GITHUB_OWNER, GITHUB_REPO, branch, and /" +
+      "Not found (HTTP 404). Check that the repo is public and /" +
         WIDGETS_PATH +
-        " path."
+        " exists on branch " +
+        GITHUB_BRANCH +
+        "."
     );
   }
   if (status !== 200) {
@@ -122,20 +89,25 @@ async function fetchWidgetsList(token) {
   );
 }
 
-async function fetchRawFile(token, repoPath) {
+async function fetchRawFile(repoPath) {
   const encodedPath = encodeURIComponent(repoPath).replace(/%2F/g, "/");
   const url =
-    "https://api.github.com/repos/" +
+    "https://raw.githubusercontent.com/" +
     encodeURIComponent(GITHUB_OWNER) +
     "/" +
     encodeURIComponent(GITHUB_REPO) +
-    "/contents/" +
+    "/" +
+    encodeURIComponent(GITHUB_BRANCH) +
+    "/" +
     encodedPath +
-    "?ref=" +
-    encodeURIComponent(GITHUB_BRANCH);
+    "?t=" +
+    Date.now();
 
   const req = new Request(url);
-  req.headers = buildHeaders(token, "application/vnd.github.raw+json");
+  req.headers = {
+    "User-Agent": "Scriptable-SyncWidgets",
+    "Cache-Control": "no-cache",
+  };
 
   let content;
   try {
@@ -155,8 +127,8 @@ async function fetchRawFile(token, repoPath) {
   return content;
 }
 
-async function runSync(token) {
-  const files = await fetchWidgetsList(token);
+async function runSync() {
+  const files = await fetchWidgetsList();
   if (files.length === 0) {
     await showMessage(
       "Connected",
@@ -178,7 +150,7 @@ async function runSync(token) {
 
   for (const file of files) {
     try {
-      const content = await fetchRawFile(token, file.path);
+      const content = await fetchRawFile(file.path);
       const destPath = fm.joinPath(rootDir, file.name);
       fm.writeString(destPath, content);
       synced.push(file.name);
@@ -227,46 +199,8 @@ async function main() {
     return;
   }
 
-  let token = Keychain.contains(KEYCHAIN_TOKEN_KEY)
-    ? Keychain.get(KEYCHAIN_TOKEN_KEY)
-    : null;
-
-  if (token) {
-    const menu = new Alert();
-    menu.title = "SyncWidgets";
-    menu.message = GITHUB_OWNER + "/" + GITHUB_REPO + " (" + GITHUB_BRANCH + ")";
-    menu.addAction("Sync Now");
-    menu.addAction("Update GitHub Token");
-    menu.addAction("Remove Saved Token");
-    menu.addCancelAction("Cancel");
-
-    const choice = await menu.present();
-    if (choice === -1) {
-      Script.complete();
-      return;
-    }
-    if (choice === 1) {
-      token = await promptForToken("Enter your new Fine-Grained GitHub PAT.");
-      if (!token) {
-        Script.complete();
-        return;
-      }
-    } else if (choice === 2) {
-      Keychain.remove(KEYCHAIN_TOKEN_KEY);
-      await showMessage("Token Removed", "GitHub PAT removed from Keychain.");
-      Script.complete();
-      return;
-    }
-  } else {
-    token = await promptForToken();
-    if (!token) {
-      Script.complete();
-      return;
-    }
-  }
-
   try {
-    await runSync(token);
+    await runSync();
   } catch (err) {
     await showMessage("Sync Failed", err.message || String(err));
   }
