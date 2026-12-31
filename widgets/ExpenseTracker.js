@@ -9,6 +9,8 @@
 
 // ===== Settings =====
 const ROOT_FOLDER = "expenses";
+const WIDGET_CACHE_FILE = "expense_tracker_widget_cache.json";
+const WIDGET_REFRESH_MINUTES = 5;
 const SHORTCUT_NAME = "Add Expense";
 const DEFAULT_MONTHLY_BUDGET = 0; // Or set in-app via "Set Monthly Budget"
 const CATEGORIES = [
@@ -164,6 +166,47 @@ function parseCSV(text) {
 // ===== Storage (iCloud Drive/Scriptable/expenses/YYYY-MM/) =====
 function getFileManager() {
   return FileManager.iCloud();
+}
+
+function writeLocalCache(now, stats) {
+  try {
+    const localFm = FileManager.local();
+    const cachePath = localFm.joinPath(
+      localFm.documentsDirectory(),
+      WIDGET_CACHE_FILE
+    );
+    const payload = {
+      monthKey: now.monthKey,
+      dateKey: now.dateKey,
+      budget: stats.budget,
+      monthTotal: stats.monthTotal,
+      todayTotal: stats.todayTotal,
+      remaining: stats.remaining,
+      pctUsed: stats.pctUsed,
+      updatedAt: Date.now(),
+    };
+    localFm.writeString(cachePath, JSON.stringify(payload));
+  } catch (_) {
+    // Non-fatal: iCloud remains the primary store
+  }
+}
+
+function readLocalCache() {
+  try {
+    const localFm = FileManager.local();
+    const cachePath = localFm.joinPath(
+      localFm.documentsDirectory(),
+      WIDGET_CACHE_FILE
+    );
+    if (!localFm.fileExists(cachePath)) return null;
+    const raw = localFm.readString(cachePath);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return null;
+    return parsed;
+  } catch (_) {
+    return null;
+  }
 }
 
 function ensureMonthDirectory(fm, monthKey) {
@@ -604,6 +647,7 @@ async function addExpense(amountInput, categoryInput, subcategoryInput) {
     budget,
     entries: allEntries,
   });
+  writeLocalCache(now, stats);
 
   return { entry: dayEntries[dayEntries.length - 1], stats, now };
 }
@@ -628,6 +672,7 @@ async function updateMonthlyBudget(budgetInput) {
     budget,
     entries: allEntries,
   });
+  writeLocalCache(now, stats);
 
   return { stats, now };
 }
@@ -640,13 +685,44 @@ async function buildWidget(familyOverride) {
 
   const budget = await loadBudget(fm, monthDir);
   const entries = await loadMonthEntries(fm, monthDir);
-  const stats = computeStats(entries, budget, now.dateKey);
+  let stats = computeStats(entries, budget, now.dateKey);
+
+  const localCache = readLocalCache();
+  if (
+    localCache &&
+    localCache.monthKey === now.monthKey &&
+    localCache.dateKey === now.dateKey &&
+    typeof localCache.updatedAt === "number"
+  ) {
+    const summaryPath = fm.joinPath(monthDir, now.monthKey + "-summary.txt");
+    let icloudModMs = 0;
+    if (fm.fileExists(summaryPath)) {
+      try {
+        const modDate = fm.modificationDate(summaryPath);
+        if (modDate) icloudModMs = modDate.getTime();
+      } catch (_) {}
+    }
+    if (localCache.updatedAt > icloudModMs) {
+      stats = {
+        budget: roundMoney(localCache.budget),
+        monthTotal: roundMoney(localCache.monthTotal),
+        todayTotal: roundMoney(localCache.todayTotal),
+        remaining: roundMoney(localCache.remaining),
+        pctUsed: localCache.pctUsed,
+        byCategory: stats.byCategory,
+        byDay: stats.byDay,
+      };
+    }
+  }
 
   const family = familyOverride || config.widgetFamily || "medium";
   const isLarge = family === "large";
 
   const widget = new ListWidget();
   widget.backgroundColor = new Color(COLORS.bg);
+  widget.refreshAfterDate = new Date(
+    Date.now() + 1000 * 60 * WIDGET_REFRESH_MINUTES
+  );
   widget.setPadding(
     isLarge ? 24 : 18,
     isLarge ? 24 : 20,
