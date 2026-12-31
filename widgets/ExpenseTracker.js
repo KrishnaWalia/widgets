@@ -1,10 +1,11 @@
 // ExpenseTracker.js
 // Single-file Scriptable expense tracker widget (Medium & Large).
-// Stores monthly folders under iCloud Drive/Scriptable/expenses/YYYY-MM/:
-//   - budget.json         (monthly budget)
-//   - YYYY-MM-DD.csv      (daily entries + daily TOTAL row; opens in Apple Numbers)
-//   - YYYY-MM-summary.csv (monthly totals, category totals, full ledger; opens in Numbers)
-//   - YYYY-MM-summary.txt (plain-text monthly preview)
+// Stores files under iCloud Drive/Scriptable/expenses/:
+//   - YYYY-summary.txt               (plain-text yearly summary)
+//   - YYYY-MM/budget.json            (monthly budget)
+//   - YYYY-MM/YYYY-MM-DD.csv         (daily entries + TOTAL; Numbers/CSV only, no daily .txt)
+//   - YYYY-MM/YYYY-MM-summary.csv    (monthly totals, category totals, ledger; opens in Numbers)
+//   - YYYY-MM/YYYY-MM-summary.txt    (plain-text monthly preview)
 
 // ===== Settings =====
 const ROOT_FOLDER = "expenses";
@@ -55,6 +56,7 @@ function getLocalDateParts(date) {
   const hour = pad2(d.getHours());
   const minute = pad2(d.getMinutes());
   return {
+    yearKey: String(year),
     monthKey: year + "-" + month,
     dateKey: year + "-" + month + "-" + day,
     timeKey: hour + ":" + minute,
@@ -412,6 +414,127 @@ function writeMonthlyReports(fm, monthDir, monthKey, entries, stats) {
   );
 }
 
+async function writeYearlyReport(fm, yearKey) {
+  const baseDir = fm.joinPath(fm.documentsDirectory(), ROOT_FOLDER);
+  if (!fm.fileExists(baseDir)) {
+    fm.createDirectory(baseDir);
+  }
+
+  let names = [];
+  try {
+    names = fm.listContents(baseDir);
+  } catch (_) {
+    names = [];
+  }
+
+  const monthPattern = new RegExp("^" + yearKey + "-\\d{2}$");
+  const monthFolders = names
+    .filter((name) => {
+      if (!monthPattern.test(name)) return false;
+      const full = fm.joinPath(baseDir, name);
+      return fm.isDirectory(full);
+    })
+    .sort();
+
+  let yearTotal = 0;
+  let yearBudget = 0;
+  let totalEntries = 0;
+  const byCategory = {};
+  const monthRows = [];
+
+  for (const monthKey of monthFolders) {
+    const mDir = fm.joinPath(baseDir, monthKey);
+    const budget = await loadBudget(fm, mDir);
+    const entries = await loadMonthEntries(fm, mDir);
+
+    let monthSpent = 0;
+    for (const e of entries) {
+      monthSpent = roundMoney(monthSpent + e.amount);
+      if (!byCategory[e.category]) {
+        byCategory[e.category] = { total: 0, count: 0 };
+      }
+      byCategory[e.category].total = roundMoney(
+        byCategory[e.category].total + e.amount
+      );
+      byCategory[e.category].count += 1;
+    }
+
+    yearTotal = roundMoney(yearTotal + monthSpent);
+    if (budget > 0) {
+      yearBudget = roundMoney(yearBudget + budget);
+    }
+    totalEntries += entries.length;
+    monthRows.push({
+      monthKey: monthKey,
+      spent: monthSpent,
+      budget: budget,
+      count: entries.length,
+    });
+  }
+
+  const yearRemaining = yearBudget > 0 ? roundMoney(yearBudget - yearTotal) : 0;
+  const yearPct = yearBudget > 0 ? Math.round((yearTotal / yearBudget) * 100) : 0;
+  const categoryList = Object.keys(byCategory).sort(
+    (a, b) => byCategory[b].total - byCategory[a].total
+  );
+
+  const txtLines = [
+    "YEARLY EXPENSE SUMMARY — " + yearKey,
+    "========================================",
+    "Total Budget   : " + (yearBudget > 0 ? formatINR(yearBudget) : "Not set"),
+    "Total Spent    : " + formatINR(yearTotal),
+    "Remaining      : " +
+      (yearBudget > 0
+        ? formatINR(yearRemaining) + " (" + yearPct + "% used)"
+        : "N/A"),
+    "Entries        : " + totalEntries,
+    "",
+    "BY MONTH",
+    "----------------------------------------",
+  ];
+
+  if (monthRows.length === 0) {
+    txtLines.push("(No monthly data yet)");
+  } else {
+    for (const m of monthRows) {
+      const budgetPart = m.budget > 0 ? " / " + formatINR(m.budget) : "";
+      txtLines.push(
+        m.monthKey +
+          "        : " +
+          formatINR(m.spent) +
+          budgetPart +
+          " (" +
+          m.count +
+          ")"
+      );
+    }
+  }
+
+  txtLines.push("");
+  txtLines.push("BY CATEGORY");
+  txtLines.push("----------------------------------------");
+  if (categoryList.length === 0) {
+    txtLines.push("(No expenses yet)");
+  } else {
+    for (const cat of categoryList) {
+      const info = byCategory[cat];
+      txtLines.push(
+        cat.padEnd(15, " ") +
+          ": " +
+          formatINR(info.total) +
+          " (" +
+          info.count +
+          ")"
+      );
+    }
+  }
+
+  fm.writeString(
+    fm.joinPath(baseDir, yearKey + "-summary.txt"),
+    txtLines.join("\n") + "\n"
+  );
+}
+
 async function addExpense(amountInput, categoryInput, subcategoryInput) {
   const amount = parseAmount(amountInput);
   if (!Number.isFinite(amount) || amount <= 0) {
@@ -443,6 +566,7 @@ async function addExpense(amountInput, categoryInput, subcategoryInput) {
   const allEntries = await loadMonthEntries(fm, monthDir);
   const stats = computeStats(allEntries, budget, now.dateKey);
   writeMonthlyReports(fm, monthDir, now.monthKey, allEntries, stats);
+  await writeYearlyReport(fm, now.yearKey);
 
   return { entry: dayEntries[dayEntries.length - 1], stats, now };
 }
@@ -462,6 +586,7 @@ async function updateMonthlyBudget(budgetInput) {
   const allEntries = await loadMonthEntries(fm, monthDir);
   const stats = computeStats(allEntries, budget, now.dateKey);
   writeMonthlyReports(fm, monthDir, now.monthKey, allEntries, stats);
+  await writeYearlyReport(fm, now.yearKey);
 
   return { stats, now };
 }
@@ -705,6 +830,24 @@ async function showMonthlyTxtInApp() {
   await showAlert(now.monthKey + " Summary", content);
 }
 
+async function showYearlyTxtInApp() {
+  const fm = getFileManager();
+  const now = getLocalDateParts(new Date());
+  const baseDir = fm.joinPath(fm.documentsDirectory(), ROOT_FOLDER);
+  const txtPath = fm.joinPath(baseDir, now.yearKey + "-summary.txt");
+  const content = await readTextFileSafe(fm, txtPath);
+  if (!content) {
+    await showAlert(
+      "No Yearly Summary Yet",
+      "Add an expense or set a budget to generate " +
+        now.yearKey +
+        "-summary.txt."
+    );
+    return;
+  }
+  await showAlert(now.yearKey + " Yearly Summary", content);
+}
+
 async function runInAppMenu() {
   const menu = new Alert();
   menu.title = "ExpenseTracker";
@@ -714,6 +857,7 @@ async function runInAppMenu() {
   menu.addAction("Preview Medium Widget");
   menu.addAction("Preview Large Widget");
   menu.addAction("View Monthly Summary (.txt)");
+  menu.addAction("View Yearly Summary (.txt)");
   menu.addCancelAction("Cancel");
 
   const choice = await menu.presentSheet();
@@ -729,6 +873,8 @@ async function runInAppMenu() {
     await w.presentLarge();
   } else if (choice === 4) {
     await showMonthlyTxtInApp();
+  } else if (choice === 5) {
+    await showYearlyTxtInApp();
   }
 }
 
