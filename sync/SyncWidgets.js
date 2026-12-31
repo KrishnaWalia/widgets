@@ -5,7 +5,7 @@
 
 // ===== Settings =====
 const GITHUB_OWNER = "KrishnaWalia";
-const GITHUB_REPO = "Iphone-widgets";
+const GITHUB_REPO = "widgets";
 const GITHUB_BRANCH = "main";
 const WIDGETS_PATH = "widgets";
 

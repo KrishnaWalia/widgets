@@ -1,6 +1,6 @@
-# Iphone-widgets
+# widgets
 
-Single-file iPhone home screen widgets for the [Scriptable](https://scriptable.app/) app, synced from the public `KrishnaWalia/Iphone-widgets` repository into iCloud Drive via `sync/SyncWidgets.js`.
+Single-file iPhone home screen widgets for the [Scriptable](https://scriptable.app/) app, synced from the public `KrishnaWalia/widgets` repository into iCloud Drive via `sync/SyncWidgets.js`.
 
 ## Repository Layout
 
